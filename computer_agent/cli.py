@@ -122,7 +122,11 @@ async def cmd_setup(cfg: Config) -> int:
     """One-time manual sign-in / verification for the DeepSeek profile."""
     print(BANNER)
     if uses_real_browser(cfg):
-        print(f"\n[SETUP] Opening DeepSeek in your real browser ({cfg.deepseek_browser}) with a clean agent profile.")
+        if getattr(cfg, "deepseek_use_real_profile", True):
+            print(f"\n[SETUP] Opening DeepSeek in your real browser ({cfg.deepseek_browser}) with your normal logins (copied profile).")
+            print("[SETUP] Close all normal Chrome/Edge/Brave windows first; the agent copies your cookies/logins into its own profile.")
+        else:
+            print(f"\n[SETUP] Opening DeepSeek in your real browser ({cfg.deepseek_browser}) with a clean agent profile.")
         print("[SETUP] To use a different DeepSeek account, run `--reset-account` first, then `--setup` again.")
     else:
         print("\n[SETUP] Opening DeepSeek in a dedicated browser window (profile: profiles/deepseek).")
@@ -318,7 +322,7 @@ def run_doctor(cfg: Config) -> int:
         line("OS input injection", "available (/dev/uinput writable)" if can_uinput else "unavailable (browser target mode handles input inside the browser)", None)
 
     if is_windows:
-        from .ai.real_browser_brain import find_browser, profile_dir_name
+        from .ai.real_browser_brain import find_browser, profile_imported, resolve_profile_dir
 
         choice = (cfg.deepseek_browser or "auto").strip().lower()
         found = None
@@ -326,8 +330,13 @@ def run_doctor(cfg: Config) -> int:
             found = find_browser(choice)
         if found:
             exe, name = found
-            prof = cfg.profiles_dir / profile_dir_name(name)
-            state = "initialized; sign-in checked live by --setup" if prof.exists() and any(prof.iterdir()) else "clean - sign-in needed"
+            prof, copies_normal = resolve_profile_dir(cfg, name)
+            if profile_imported(prof):
+                state = "copied from your normal profile; sign-in checked live by --setup"
+            elif copies_normal:
+                state = "will copy your normal profile on next run"
+            else:
+                state = "initialized; sign-in checked live by --setup" if prof.exists() and any(prof.iterdir()) else "clean - sign-in needed"
             line("DeepSeek brain", f"real {name.capitalize()} browser + real mouse/keyboard", True)
             line("DeepSeek profile", f"{prof} ({state})")
         else:

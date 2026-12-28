@@ -2,7 +2,9 @@
 
 The older :class:`DeepSeekBrowser` drives Playwright's bundled Firefox with a saved
 Playwright profile and DOM automation.  This variant instead opens the user's real
-installed Chromium browser (Chrome by default) in its own clean profile:
+installed Chromium browser (Chrome by default) in its own agent profile, which by default
+is copied once from the user's normal profile (so their cookies/logins/extensions are
+there), or starts clean under ``profiles/`` when ``CUA_DEEPSEEK_REAL_PROFILE=0``:
 
   * **Real OS input** - the visible cursor glides to DeepSeek's message box, clicks it,
     screenshots are pasted from the Windows clipboard with a real ``Ctrl+V``, prompts
@@ -269,6 +271,24 @@ def import_real_profile(user_data_dir: Path, profile_dir: Path) -> list[str]:
     return errors
 
 
+def profile_imported(profile_dir: Path) -> bool:
+    """True when the agent profile was already copied from the user's normal browser profile."""
+    return (profile_dir / _PROFILE_MARKER).is_file()
+
+
+def resolve_profile_dir(cfg: Config, browser: str) -> tuple[Path, bool]:
+    """Return ``(agent_profile_dir, will_copy_normal_profile)`` for the given browser.
+
+    The browser is always launched with ``--user-data-dir=<agent profile>`` (Chrome 136+
+    ignores ``--remote-debugging-port`` on its default user-data directory).  By default
+    (``deepseek_use_real_profile=True``) the agent profile is filled once by copying the
+    user's normal ``Default`` profile + ``Local State`` (cookies, logins, extensions).
+    """
+    profile = cfg.profiles_dir / profile_dir_name(browser)
+    copies = bool(getattr(cfg, "deepseek_use_real_profile", True)) and find_default_user_data_dir(browser) is not None
+    return profile, copies
+
+
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -336,6 +356,7 @@ class RealBrowserBrain(DeepSeekBrowser):
         self._hwnd: int | None = None
         self._browser_name: str = "chrome"
         self._profile_dir: Path | None = None
+        self._using_real_profile: bool = False
         self._active_page: Any = None
         self._input: Any = None
 
@@ -352,13 +373,19 @@ class RealBrowserBrain(DeepSeekBrowser):
             return ""
 
     def _stop_profile_browsers(self) -> None:
-        """Stop stale browser processes that hold our dedicated agent profile (only that profile)."""
+        """Stop stale agent-launched browsers using our profile (never the user's normal windows).
+
+        Only processes whose command line has our dedicated agent profile directory are
+        stopped, so a normally opened Chrome/Edge/Brave window (including the user's real
+        profile) is never touched.
+        """
         if self._profile_dir is None:
             return
+        exe = _APP_EXE.get(self._browser_name, self._browser_name)
         needle = str(self._profile_dir).replace("'", "''")
         script = (
-            "$procs = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(chrome|msedge|brave)\\.exe$' "
-            f"-and $_.CommandLine -and $_.CommandLine -like '*{needle}*' }}; "
+            f"$procs = Get-CimInstance Win32_Process -Filter \"Name='{exe}.exe'\" | Where-Object {{ "
+            f"$_.CommandLine -and $_.CommandLine -like '*{needle}*' }}; "
             "foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }"
         )
         self._run_powershell(script, timeout=20.0)
@@ -386,13 +413,16 @@ class RealBrowserBrain(DeepSeekBrowser):
             return
         self._profile_dir.mkdir(parents=True, exist_ok=True)
         if not getattr(self.cfg, "deepseek_use_real_profile", True):
+            self._using_real_profile = False
             return
-        if (self._profile_dir / _PROFILE_MARKER).is_file():
+        if profile_imported(self._profile_dir):
+            self._using_real_profile = True
             return
         name = self._browser_name
         cap = name.capitalize()
         src = find_default_user_data_dir(name)
         if src is None:
+            self._using_real_profile = False
             self.notify(
                 f"[INFO] No normal {cap} profile was found to copy; using a clean agent profile. "
                 "Sign in once with --setup."
@@ -419,6 +449,7 @@ class RealBrowserBrain(DeepSeekBrowser):
             self.log.warning(
                 "Profile copy finished with %d skipped/locked file(s): %s", len(errors), "; ".join(errors[:5])
             )
+        self._using_real_profile = True
         self.notify(
             f"[OK] Using your normal {cap} logins in the agent browser (profile: profiles/{self._profile_dir.name})."
         )
@@ -435,7 +466,7 @@ class RealBrowserBrain(DeepSeekBrowser):
             )
         exe, name = found
         self._browser_name = name
-        self._profile_dir = self.cfg.profiles_dir / profile_dir_name(name)
+        self._profile_dir, _ = resolve_profile_dir(self.cfg, name)
 
         if self._input is None:
             from ..automation.windows_desktop import WindowsDesktopTarget
@@ -468,8 +499,17 @@ class RealBrowserBrain(DeepSeekBrowser):
         ]
         self._proc = subprocess.Popen(args)  # noqa: S603 - fixed local executable
 
-        up = await asyncio.to_thread(wait_for_port, "127.0.0.1", port, 25.0)
+        up = await asyncio.to_thread(wait_for_port, "127.0.0.1", port, 30.0)
         if not up:
+            # Do not leave a half-started browser behind to block the next run.
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(self._proc.pid), "/T", "/F"],
+                    capture_output=True, timeout=10, creationflags=_CREATE_NO_WINDOW,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            self._proc = None
             raise DeepSeekError(f"{name} did not expose its local DevTools port in time")
         try:
             self._browser = await playwright.chromium.connect_over_cdp(endpoint_url("127.0.0.1", port))
@@ -482,10 +522,16 @@ class RealBrowserBrain(DeepSeekBrowser):
                 break
             await asyncio.sleep(0.25)
         self._register_chat_window()
-        self.notify(
-            f"[INFO] DeepSeek is opening in a real {name.capitalize()} window "
-            f"(profile: profiles/{self._profile_dir.name}); the agent drives it with the real mouse and keyboard."
-        )
+        if self._using_real_profile:
+            self.notify(
+                f"[INFO] DeepSeek is opening in real {name.capitalize()} with your normal logins "
+                f"(profile: profiles/{self._profile_dir.name}); the agent drives it with the real mouse and keyboard."
+            )
+        else:
+            self.notify(
+                f"[INFO] DeepSeek is opening in a real {name.capitalize()} window "
+                f"(clean profile: profiles/{self._profile_dir.name}); the agent drives it with the real mouse and keyboard."
+            )
 
     def _register_chat_window(self) -> None:
         if self._target is None:

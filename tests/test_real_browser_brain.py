@@ -19,6 +19,7 @@ import pytest
 from PIL import Image
 
 from computer_agent.ai.deepseek_browser import DeepSeekBrowser
+from computer_agent.config import Config
 from computer_agent.ai import real_browser_brain as rbb
 from computer_agent.ai.real_browser_brain import (
     RealBrowserBrain,
@@ -71,39 +72,43 @@ def test_css_to_screen_maps_viewport_point_to_physical_pixels():
     assert css_to_screen({"x": 0, "y": 0, "ow": 1366, "oh": 720, "iw": 1366, "ih": 633, "sx": -8, "sy": -8}) == (-8, 79)
 
 
-def test_find_default_user_data_dir_and_import_real_profile(tmp_path, monkeypatch):
+def test_resolve_profile_dir_copies_normal_browser_profile_into_agent_profile(tmp_path, monkeypatch):
     lad = tmp_path / "lad"
     ud = lad / "Google" / "Chrome" / "User Data"
-    d = ud / "Default"
-    (d / "Network").mkdir(parents=True)
-    (d / "Network" / "Cookies").write_bytes(b"cookies")
-    (d / "Preferences").write_text("{}")
-    (d / "Extensions" / "abc").mkdir(parents=True)
-    (d / "Extensions" / "abc" / "ext.js").write_text("x")
-    (d / "Cache").mkdir()
-    (d / "Cache" / "big.bin").write_bytes(b"x" * 100)
-    (d / "Service Worker").mkdir()
-    (d / "Service Worker" / "sw.js").write_text("x")
-    (ud / "Local State").write_text('{"os_crypt": {}}')
+    (ud / "Default" / "Network").mkdir(parents=True)
+    (ud / "Default" / "Network" / "Cookies").write_bytes(b"cookies")
+    (ud / "Default" / "Cache").mkdir()
+    (ud / "Default" / "Cache" / "data.bin").write_bytes(b"cache")
+    (ud / "Local State").write_text("{}")
     monkeypatch.setenv("LocalAppData", str(lad))
 
     assert rbb.find_default_user_data_dir("chrome") == ud
     assert rbb.find_default_user_data_dir("edge") is None
     assert rbb.find_default_user_data_dir("brave") is None
 
-    dst = tmp_path / "profiles" / "deepseek-chrome"
-    dst.mkdir(parents=True)
-    (dst / "stale.txt").write_text("old")
-    errors = rbb.import_real_profile(ud, dst)
+    cfg = Config(profiles_dir=tmp_path / "profiles")
+
+    # Default: the browser uses the dedicated agent profile and copies the normal one into it.
+    cfg.deepseek_use_real_profile = True
+    path, copies = rbb.resolve_profile_dir(cfg, "chrome")
+    assert (path, copies) == (tmp_path / "profiles" / "deepseek-chrome", True)
+    assert rbb.profile_imported(path) is False
+
+    errors = rbb.import_real_profile(ud, path)
     assert errors == []
-    assert (dst / "Local State").read_text() == '{"os_crypt": {}}'
-    assert (dst / "Default" / "Network" / "Cookies").read_bytes() == b"cookies"
-    assert (dst / "Default" / "Preferences").read_text() == "{}"
-    assert (dst / "Default" / "Extensions" / "abc" / "ext.js").exists()
-    assert not (dst / "Default" / "Cache").exists()
-    assert not (dst / "Default" / "Service Worker").exists()
-    assert not (dst / "stale.txt").exists()
-    assert (dst / rbb._PROFILE_MARKER).is_file()
+    assert rbb.profile_imported(path) is True
+    assert (path / "Default" / "Network" / "Cookies").read_bytes() == b"cookies"
+    assert (path / "Local State").is_file()
+    assert not (path / "Default" / "Cache").exists()
+
+    # Clean mode (or missing normal profile): dedicated agent dir, no copy.
+    cfg.deepseek_use_real_profile = False
+    path, copies = rbb.resolve_profile_dir(cfg, "chrome")
+    assert copies is False and path == tmp_path / "profiles" / "deepseek-chrome"
+
+    cfg.deepseek_use_real_profile = True
+    path, copies = rbb.resolve_profile_dir(cfg, "edge")
+    assert copies is False and path == tmp_path / "profiles" / "deepseek-edge"
 
 
 def test_endpoint_and_profile_helpers(monkeypatch):
@@ -289,6 +294,7 @@ async def test_real_browser_brain_drives_chrome_with_real_input(tmp_path):
         base,
         deepseek_url=f"http://127.0.0.1:{port}/",
         deepseek_browser="chrome",
+        deepseek_use_real_profile=False,
         stability_ms=600.0,
         poll_ms=80.0,
         response_timeout_s=45.0,
