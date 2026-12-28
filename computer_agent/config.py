@@ -43,6 +43,11 @@ class Config:
     # Windows: "auto" (real installed Chrome/Edge/Brave driven by the real mouse/keyboard),
     # or "chrome" / "edge" / "brave" to pick one, or "playwright" for the older Firefox brain.
     deepseek_browser: str = field(default_factory=lambda: _env_str("CUA_DEEPSEEK_BROWSER", "auto"))
+    # Windows real-browser brain: copy the user's normal browser profile (cookies/logins/extensions)
+    # into the agent profile so DeepSeek opens already signed in. Set to "0" for a clean profile.
+    deepseek_use_real_profile: bool = field(
+        default_factory=lambda: os.environ.get("CUA_DEEPSEEK_REAL_PROFILE", "1").strip().lower() not in ("0", "false", "no", "off")
+    )
     brain_viewport: tuple[int, int] = (1280, 800)
 
     # --- target environment ---------------------------------------------

@@ -230,6 +230,9 @@ async def cmd_reset_account(cfg: Config) -> int:
     if failed:
         return 1
     print("\n[RESET] Done. Old sessions/cookies are only in the backups (safe to delete later).")
+    if uses_real_browser(cfg) and getattr(cfg, "deepseek_use_real_profile", True):
+        print("[RESET] Note: the default real-browser mode copies your normal Chrome profile again on the next run;")
+        print("        sign out of DeepSeek in Chrome first, or set CUA_DEEPSEEK_REAL_PROFILE=0 for a clean profile.")
     print("[RESET] Next: run `--setup` (with `--target desktop` if you use desktop mode) and sign in manually")
     print("        with the DeepSeek account you want to use. The agent never asks for your password.")
     return 0

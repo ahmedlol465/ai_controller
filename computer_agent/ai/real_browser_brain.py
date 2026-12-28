@@ -25,8 +25,10 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import io
+import json
 import logging
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -77,6 +79,27 @@ BROWSER_PATHS: dict[str, list[str]] = {
 }
 
 _APP_EXE = {"chrome": "chrome", "edge": "msedge", "brave": "brave"}
+
+# The user's normal browser user-data directory (profile with their logins / cookies).
+DEFAULT_USER_DATA_DIRS: dict[str, str] = {
+    "chrome": r"{localappdata}\Google\Chrome\User Data",
+    "edge": r"{localappdata}\Microsoft\Edge\User Data",
+    "brave": r"{localappdata}\BraveSoftware\Brave-Browser\User Data",
+}
+
+# Rebuildable caches inside the normal "Default" profile that are skipped when copying.
+# Everything else (cookies, logins, preferences, bookmarks, extensions, IndexedDB, local
+# storage, history) is copied so the agent browser behaves like the user's normal browser.
+_PROFILE_SKIP_DIRS = {
+    "Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
+    "GrShaderCache", "GraphiteDawnCache", "ShaderCache", "Service Worker", "File System",
+    "Shared Dictionary", "Storage", "blob_storage", "Crashpad", "component_crx_cache",
+    "extensions_crx_cache", "optimization_guide_model_store", "Safe Browsing", "Streaming",
+    "Segmentation Platform",
+}
+_NESTED_CACHE_DIRS = {"Cache", "Code Cache", "GPUCache", "DawnCache", "DawnWebGPUCache", "GrShaderCache", "ShaderCache"}
+# Marker written inside the agent profile after copying the user's normal profile.
+_PROFILE_MARKER = ".cua-profile-source"
 
 if IS_WINDOWS:  # pragma: no branch - Windows-only module
     user32 = ctypes.windll.user32
@@ -159,10 +182,7 @@ def find_browser(preference: str = "auto") -> tuple[str, str] | None:
         order = [pref]
     else:
         return None
-    fmt_env = {k.lower(): v for k, v in os.environ.items()}
-    fmt_env.setdefault("programfiles", r"C:\Program Files")
-    fmt_env.setdefault("programfiles(x86)", r"C:\Program Files (x86)")
-    fmt_env.setdefault("localappdata", str(Path.home() / "AppData" / "Local"))
+    fmt_env = _env_paths()
     for name in order:
         for template in BROWSER_PATHS[name]:
             try:
@@ -173,6 +193,80 @@ def find_browser(preference: str = "auto") -> tuple[str, str] | None:
             if p.is_file():
                 return str(p), name
     return None
+
+
+def _env_paths() -> dict[str, str]:
+    """Case-insensitive environment lookup for path templates (Windows stores keys upper-case)."""
+    fmt_env = {k.lower(): v for k, v in os.environ.items()}
+    fmt_env.setdefault("programfiles", r"C:\Program Files")
+    fmt_env.setdefault("programfiles(x86)", r"C:\Program Files (x86)")
+    fmt_env.setdefault("localappdata", str(Path.home() / "AppData" / "Local"))
+    return fmt_env
+
+
+def find_default_user_data_dir(browser: str) -> Path | None:
+    """Return the normal user-data dir of ``browser`` when it has a ``Default`` profile."""
+    template = DEFAULT_USER_DATA_DIRS.get((browser or "").strip().lower())
+    if not template:
+        return None
+    try:
+        raw = template.format(**_env_paths())
+    except KeyError:
+        return None
+    p = Path(raw)
+    return p if (p / "Default").is_dir() else None
+
+
+def import_real_profile(user_data_dir: Path, profile_dir: Path) -> list[str]:
+    """Copy the user's normal browser profile (``Default`` + ``Local State``) into ``profile_dir``.
+
+    ``Local State`` is needed to decrypt the copied cookies/passwords (DPAPI, same Windows
+    user), so copying it together with ``Default`` keeps the user signed in everywhere.
+    Returns a list of copy errors (empty when every file was copied).
+    """
+    src_default = user_data_dir / "Default"
+    if not src_default.is_dir():
+        raise FileNotFoundError(f"no Default profile in {user_data_dir}")
+    errors: list[str] = []
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    for child in list(profile_dir.iterdir()):
+        try:
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        except OSError as exc:
+            errors.append(f"could not clear old {child.name}: {exc}")
+    state = user_data_dir / "Local State"
+    if state.is_file():
+        try:
+            shutil.copy2(state, profile_dir / "Local State")
+        except OSError as exc:
+            errors.append(f"Local State: {exc}")
+    dst_default = profile_dir / "Default"
+    for root, dirs, files in os.walk(src_default):
+        rel = Path(root).relative_to(src_default)
+        if rel == Path("."):
+            dirs[:] = [d for d in dirs if d not in _PROFILE_SKIP_DIRS]
+        else:
+            dirs[:] = [d for d in dirs if d not in _NESTED_CACHE_DIRS]
+        target_dir = dst_default / rel
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            errors.append(f"{rel}: {exc}")
+            dirs[:] = []
+            continue
+        for fname in files:
+            try:
+                shutil.copy2(Path(root) / fname, target_dir / fname)
+            except OSError as exc:
+                errors.append(f"{rel / fname}: {exc}")
+    (profile_dir / _PROFILE_MARKER).write_text(
+        json.dumps({"source": str(user_data_dir), "imported_at": time.strftime("%Y-%m-%d %H:%M:%S")}),
+        encoding="utf-8",
+    )
+    return errors
 
 
 def free_port() -> int:
@@ -269,6 +363,66 @@ class RealBrowserBrain(DeepSeekBrowser):
         )
         self._run_powershell(script, timeout=20.0)
 
+    def _normal_browser_running(self) -> bool:
+        """True when the user's normal (default-profile) browser of this kind is open."""
+        exe = _APP_EXE.get(self._browser_name, self._browser_name)
+        script = (
+            f"$p = Get-CimInstance Win32_Process -Filter \"Name='{exe}.exe'\" | Where-Object {{ "
+            "$_.CommandLine -and $_.CommandLine -notmatch '--user-data-dir' -and $_.CommandLine -notmatch '--type=' }; "
+            "Write-Output @($p).Count"
+        )
+        out = self._run_powershell(script, timeout=15.0)
+        nums = [int(t) for t in out.split() if t.isdigit()]
+        return bool(nums and nums[-1] > 0)
+
+    def _prepare_profile(self) -> None:
+        """Make the dedicated agent profile contain the user's normal browser logins.
+
+        The browser is launched with ``--user-data-dir=<agent profile>`` (newer Chrome refuses
+        remote debugging on the default directory), so the normal profile's cookies, logins and
+        extensions are copied into it once.  Set ``CUA_DEEPSEEK_REAL_PROFILE=0`` for a clean profile.
+        """
+        if self._profile_dir is None:
+            return
+        self._profile_dir.mkdir(parents=True, exist_ok=True)
+        if not getattr(self.cfg, "deepseek_use_real_profile", True):
+            return
+        if (self._profile_dir / _PROFILE_MARKER).is_file():
+            return
+        name = self._browser_name
+        cap = name.capitalize()
+        src = find_default_user_data_dir(name)
+        if src is None:
+            self.notify(
+                f"[INFO] No normal {cap} profile was found to copy; using a clean agent profile. "
+                "Sign in once with --setup."
+            )
+            return
+        if self._normal_browser_running():
+            raise DeepSeekError(
+                f"Your normal {cap} browser is open. Close all {cap} windows (the agent copies your normal "
+                "profile's cookies and logins into its own profile so DeepSeek is already signed in), "
+                "then run the command again."
+            )
+        self.notify(
+            f"[INFO] Copying your normal {cap} profile (logins, cookies, extensions) into the agent profile "
+            "(takes a few seconds)..."
+        )
+        errors = import_real_profile(src, self._profile_dir)
+        cookies = self._profile_dir / "Default" / "Network" / "Cookies"
+        if not cookies.is_file():
+            detail = "; ".join(errors[:2]) or "Cookies file missing"
+            raise DeepSeekError(
+                f"Could not copy your normal {cap} cookies ({detail}). Close all {cap} windows and run again."
+            )
+        if errors:
+            self.log.warning(
+                "Profile copy finished with %d skipped/locked file(s): %s", len(errors), "; ".join(errors[:5])
+            )
+        self.notify(
+            f"[OK] Using your normal {cap} logins in the agent browser (profile: profiles/{self._profile_dir.name})."
+        )
+
     async def _launch(self, playwright: Any = None) -> None:
         if self._browser is not None:
             return
@@ -282,7 +436,6 @@ class RealBrowserBrain(DeepSeekBrowser):
         exe, name = found
         self._browser_name = name
         self._profile_dir = self.cfg.profiles_dir / profile_dir_name(name)
-        self._profile_dir.mkdir(parents=True, exist_ok=True)
 
         if self._input is None:
             from ..automation.windows_desktop import WindowsDesktopTarget
@@ -297,15 +450,18 @@ class RealBrowserBrain(DeepSeekBrowser):
             playwright = self._own_pw
 
         await asyncio.to_thread(self._stop_profile_browsers)
+        await asyncio.to_thread(self._prepare_profile)
         port = free_port()
         self._port = port
         args = [
             exe,
             f"--remote-debugging-port={int(port)}",
             f"--user-data-dir={self._profile_dir}",
+            "--profile-directory=Default",
             "--start-maximized",
             "--no-first-run",
             "--no-default-browser-check",
+            "--hide-crash-restore-bubble",
             "--disable-features=Translate,msEdgeTranslate",
             "--new-window",
             self.cfg.deepseek_url,

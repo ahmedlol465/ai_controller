@@ -71,6 +71,41 @@ def test_css_to_screen_maps_viewport_point_to_physical_pixels():
     assert css_to_screen({"x": 0, "y": 0, "ow": 1366, "oh": 720, "iw": 1366, "ih": 633, "sx": -8, "sy": -8}) == (-8, 79)
 
 
+def test_find_default_user_data_dir_and_import_real_profile(tmp_path, monkeypatch):
+    lad = tmp_path / "lad"
+    ud = lad / "Google" / "Chrome" / "User Data"
+    d = ud / "Default"
+    (d / "Network").mkdir(parents=True)
+    (d / "Network" / "Cookies").write_bytes(b"cookies")
+    (d / "Preferences").write_text("{}")
+    (d / "Extensions" / "abc").mkdir(parents=True)
+    (d / "Extensions" / "abc" / "ext.js").write_text("x")
+    (d / "Cache").mkdir()
+    (d / "Cache" / "big.bin").write_bytes(b"x" * 100)
+    (d / "Service Worker").mkdir()
+    (d / "Service Worker" / "sw.js").write_text("x")
+    (ud / "Local State").write_text('{"os_crypt": {}}')
+    monkeypatch.setenv("LocalAppData", str(lad))
+
+    assert rbb.find_default_user_data_dir("chrome") == ud
+    assert rbb.find_default_user_data_dir("edge") is None
+    assert rbb.find_default_user_data_dir("brave") is None
+
+    dst = tmp_path / "profiles" / "deepseek-chrome"
+    dst.mkdir(parents=True)
+    (dst / "stale.txt").write_text("old")
+    errors = rbb.import_real_profile(ud, dst)
+    assert errors == []
+    assert (dst / "Local State").read_text() == '{"os_crypt": {}}'
+    assert (dst / "Default" / "Network" / "Cookies").read_bytes() == b"cookies"
+    assert (dst / "Default" / "Preferences").read_text() == "{}"
+    assert (dst / "Default" / "Extensions" / "abc" / "ext.js").exists()
+    assert not (dst / "Default" / "Cache").exists()
+    assert not (dst / "Default" / "Service Worker").exists()
+    assert not (dst / "stale.txt").exists()
+    assert (dst / rbb._PROFILE_MARKER).is_file()
+
+
 def test_endpoint_and_profile_helpers(monkeypatch):
     url = endpoint_url("127.0.0.1", 9222)
     assert url == "http://127.0.0.1:9222"
