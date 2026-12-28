@@ -1,0 +1,30 @@
+{
+  "manifest_version": 2,
+  "name": "Computer Agent Bridge",
+  "version": "0.1.0",
+  "description": "Local bridge that lets the Autonomous Computer Agent observe and act in this Firefox window, using the normal profile and its existing logins.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "computer-agent@local",
+      "strict_min_version": "115.0"
+    }
+  },
+  "permissions": [
+    "tabs",
+    "<all_urls>",
+    "storage"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "content_security_policy": "script-src 'self'; object-src 'self'; connect-src ws://127.0.0.1:*"
+}
