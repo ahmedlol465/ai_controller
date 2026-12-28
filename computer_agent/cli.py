@@ -523,6 +523,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="reset_account", action="store_true",
         help="archive the saved DeepSeek browser profile(s) so you can sign in with a different DeepSeek account, then exit",
     )
+    p.add_argument("--gui", action="store_true", help="open the desktop app window instead of the terminal prompt")
     p.add_argument("--doctor", action="store_true", help="print environment diagnostics and exit")
     p.add_argument("--probe-deepseek", action="store_true", help="show what the DeepSeek page currently looks like (live diagnostic)")
     p.add_argument(
@@ -562,6 +563,10 @@ async def amain(argv: list[str] | None = None) -> int:
     cfg.ensure_dirs()
     setup_logging(cfg)
 
+    if args.gui:
+        from .gui import main as gui_main
+
+        return await asyncio.to_thread(gui_main, cfg)
     if args.doctor:
         # Sync Playwright API cannot run inside the asyncio loop; use a worker thread.
         return await asyncio.to_thread(run_doctor, cfg)

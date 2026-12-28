@@ -8,6 +8,18 @@ A visual computer-use agent that runs on Debian + Sway (Wayland). It accepts a n
 
 ---
 
+## Desktop app (Windows, no terminal needed)
+
+Double-click the **AI Controller** desktop shortcut or `run_gui.vbs` in the project folder, or run `.\run.ps1 --gui`. It opens a normal window with:
+
+* a **Mode** box (Desktop by default on Windows = real mouse/keyboard; Browser = agent Firefox window),
+* a task box + **Run** button (Enter also runs), **Stop task**, **Setup / Sign in** (opens real Chrome for DeepSeek sign-in), and **Clear log**,
+* live log output and Approve/Reject dialogs for risky actions.
+
+The agent environment stays open between tasks, like the terminal version. The GUI uses built-in Tkinter, so it needs no extra packages (`computer_agent/gui.py`).
+
+---
+
 ## 1. Environment findings (inspected before implementation)
 
 | Item | Result on this machine |
