@@ -8,7 +8,8 @@ there), or starts clean under ``profiles/`` when ``CUA_DEEPSEEK_REAL_PROFILE=0``
 
   * **Real OS input** - the visible cursor glides to DeepSeek's message box, clicks it,
     screenshots are pasted from the Windows clipboard with a real ``Ctrl+V``, prompts
-    are pasted the same way, and ``Enter`` is a real key press.
+    are pasted with real ``Ctrl+V`` in chunks under 1400 chars (DeepSeek turns one
+    long paste above ~2000 chars into attachment cards), and ``Enter`` is a real key press.
   * **Read-only sensing** - a loopback DevTools connection is attached only to read the
     page state, the assistant's reply text and the screen position of UI elements.
     Nothing is clicked or typed through the browser automation layer.
@@ -770,6 +771,56 @@ class RealBrowserBrain(DeepSeekBrowser):
         await asyncio.sleep(0.08)
         await self._press("Control+v")
 
+    async def _type_prompt(self, text: str) -> None:
+        """Type text with real key presses (fallback when a paste becomes an attachment card)."""
+        if hasattr(self._input, "type_text_fast"):
+            await self._input.type_text_fast(text)
+        else:  # pragma: no cover - other input backends
+            await self._input.type_text(text)
+
+    # DeepSeek's web composer turns one Ctrl+V paste above ~2000 chars into pasted-text
+    # attachment cards and leaves the text box empty.  Pasting in balanced chunks (at most
+    # 1800 chars each, ~1400 for the ~4200-char system prompt) inserts normal editable text
+    # quickly while still using only real Ctrl+V presses.
+    _PROMPT_PASTE_CHUNK = 1800
+
+    async def _paste_prompt(self, prompt: str) -> None:
+        size = self._PROMPT_PASTE_CHUNK
+        if len(prompt) <= size:
+            await self._paste_text(prompt)
+            return
+        # Balance the chunks so the last one is never a tiny tail (a few trailing chars
+        # can be dropped by the composer after a very long paste).
+        count = (len(prompt) + size - 1) // size
+        size = (len(prompt) + count - 1) // count
+        expected = 0
+        for start in range(0, len(prompt), size):
+            part = prompt[start:start + size]
+            expected += len(part)
+            ok = False
+            got = -1
+            for _try in range(2):
+                await self._paste_text(part)
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(0.25)
+                    cur = await self._input_text()
+                    got = len(cur) if cur is not None else -1
+                    if got >= expected - 2:
+                        ok = True
+                        break
+                if ok:
+                    break
+                # The paste was dropped (composer busy); paste the same chunk again only
+                # when the text box is still shorter than expected, so no text is duplicated.
+                await asyncio.sleep(0.4)
+            if not ok:
+                raise DeepSeekError(
+                    f"pasted prompt chunk {start + 1}-{start + len(part)} did not reach the composer "
+                    f"({got} of {expected} chars)"
+                )
+            await asyncio.sleep(1.0)
+
     async def _goto_home(self) -> None:
         """Navigate the current tab to the DeepSeek site using the real address bar."""
         if self._browser is None:
@@ -905,22 +956,26 @@ class RealBrowserBrain(DeepSeekBrowser):
 
     async def _fill_prompt(self, prompt: str) -> None:
         probe = " ".join(prompt.split())[:60]
+        expected = len(" ".join(prompt.split()))
         last_len = 0
         for attempt in range(1, 4):
             if not await self._mark_input():
                 await asyncio.sleep(0.6)
                 continue
             await self._focus_composer()
+            await asyncio.sleep(0.25)
             try:
-                await self._paste_text(prompt)
+                await self._paste_prompt(prompt)
             except Exception as exc:  # noqa: BLE001
                 self.log.warning("clipboard paste failed (%s); retrying", str(exc).splitlines()[0])
-            await asyncio.sleep(0.5)
-            current = await self._input_text()
-            norm = " ".join((current or "").split())
-            last_len = len(norm)
-            if norm and (probe in norm or len(norm) >= max(20, int(len(prompt) * 0.5))):
-                return
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                current = await self._input_text()
+                norm = " ".join((current or "").split())
+                last_len = len(norm)
+                if norm and probe in norm and len(norm) >= max(20, int(expected * 0.98)):
+                    return
+                await asyncio.sleep(0.4)
             self.log.warning(
                 "Prompt did not stick in the DeepSeek composer (attempt %d/3, %d of %d chars); retrying",
                 attempt, last_len, len(prompt),

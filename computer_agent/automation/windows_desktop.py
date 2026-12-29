@@ -855,6 +855,48 @@ class WindowsDesktopTarget:
                     self._send_key_event(scan=scan, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
             await asyncio.sleep(0.03)
 
+    @staticmethod
+    def _key_input(vk: int = 0, scan: int = 0, flags: int = 0) -> _INPUT:
+        if vk and not scan:
+            try:
+                scan = int(user32.MapVirtualKeyW(vk, 0))
+            except Exception:  # noqa: BLE001
+                scan = 0
+        return _INPUT(type=INPUT_KEYBOARD, u=_INPUTUNION(ki=_KEYBDINPUT(vk, scan, flags, 0, 0)))
+
+    async def type_text_fast(self, text: str, *, events_per_batch: int = 48, pause: float = 0.006) -> None:
+        """Type a long text quickly with real Unicode key events (one SendInput call per batch).
+
+        Newlines are sent as Shift+Enter so chat composers insert a line break instead of
+        submitting, and the text stays normal editable content instead of becoming a pasted-text
+        attachment card (which is what chat sites do with long Ctrl+V pastes).
+        """
+        events: list[_INPUT] = []
+        for ch in str(text):
+            if ch == "\r":
+                continue
+            if ch == "\n":
+                events.append(self._key_input(0x10))  # Shift down
+                events.append(self._key_input(0x0D))  # Enter down
+                events.append(self._key_input(0x0D, flags=KEYEVENTF_KEYUP))
+                events.append(self._key_input(0x10, flags=KEYEVENTF_KEYUP))
+                continue
+            if ch == "\t":
+                events.append(self._key_input(0x09))
+                events.append(self._key_input(0x09, flags=KEYEVENTF_KEYUP))
+                continue
+            data = ch.encode("utf-16-le")
+            for i in range(0, len(data), 2):
+                scan = int.from_bytes(data[i:i + 2], "little")
+                events.append(self._key_input(0, scan, KEYEVENTF_UNICODE))
+                events.append(self._key_input(0, scan, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+        step = max(2, int(events_per_batch))
+        for start in range(0, len(events), step):
+            chunk = events[start:start + step]
+            arr = (_INPUT * len(chunk))(*chunk)
+            user32.SendInput(len(chunk), arr, ctypes.sizeof(_INPUT))
+            await asyncio.sleep(pause)
+
     async def press_key(self, key: str) -> None:
         mods, last_vk, last_ext = parse_shortcut(key)
         last_name = str(key).split("+")[-1]
